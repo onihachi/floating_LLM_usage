@@ -29,9 +29,9 @@ cp Resources/Info.plist "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 # Sign with a self-signed "LLMUsageFloat" code-signing certificate when one is
-# installed: its identity is stable across rebuilds, so the Keychain "Always
-# Allow" grant survives a rebuild. Otherwise fall back to an ad-hoc signature,
-# which changes with every build (the grant is lost each time).
+# installed (a stable identity across rebuilds), otherwise ad-hoc. Signing no
+# longer matters for Keychain access: the app reads through /usr/bin/security,
+# and a certificate did not stop the dialog of the direct-read fallback anyway.
 SIGN_LABEL="ad-hoc"
 IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
 if grep -q '"[^"]*LLMUsageFloat[^"]*"' <<<"$IDENTITIES"; then

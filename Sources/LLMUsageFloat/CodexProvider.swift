@@ -15,6 +15,7 @@ enum CodexProvider {
         do {
             return try await fetchFromAPI()
         } catch {
+            if NetworkErrors.isTransient(error) { throw error }
             // Session logs are always local; use them when the API is unavailable.
             if let fallback = SessionLog.latest() {
                 var r = fallback

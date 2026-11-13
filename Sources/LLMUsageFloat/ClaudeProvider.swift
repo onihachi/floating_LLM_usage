@@ -1,5 +1,7 @@
+import AppKit
 import CryptoKit
 import Foundation
+import os
 import Security
 
 /// Reads the Claude Code OAuth token (macOS Keychain, falling back to
@@ -9,21 +11,32 @@ enum ClaudeProvider {
     static let usageURL = URL(string: "https://api.anthropic.com/api/oauth/usage")!
     static let keychainService = "Claude Code-credentials"
 
+    /// Persistent (`.notice`) log of the token-refresh path, for checking after the
+    /// fact: `/usr/bin/log show --predicate 'subsystem == "dev.local.llmusagefloat"'`
+    /// (full path: zsh has a `log` builtin).
+    /// Never log credential contents.
+    private static let log = Logger(subsystem: "dev.local.llmusagefloat", category: "claude")
+
     struct Credentials {
         let accessToken: String
         let expiresAt: Date?
         let subscriptionType: String?
+        let configDir: String?
     }
 
     /// Minimum spacing between Keychain reads after a failed credential lookup,
-    /// so a logged-out CLI does not raise the keychain dialog on every refresh.
+    /// so a logged-out CLI does not make every refresh spawn `security` again.
+    /// (Reads go through /usr/bin/security and raise no dialog; a dialog could
+    /// only come from the SecItem fallback.)
     static let keychainRetryInterval: TimeInterval = 30 * 60
 
     /// - Parameter force: read the Keychain again even inside the retry
     ///   backoff (used by "今すぐ更新", e.g. right after `claude auth login`).
     static func fetch(force: Bool = false) async throws -> ProviderResult {
-        // Reuse the in-memory credentials while they are still valid: every
-        // Keychain read can raise the macOS keychain dialog (ad-hoc signed app).
+        // Reuse the in-memory credentials while they are still valid. Keychain
+        // reads go through /usr/bin/security (no dialog), so this mainly avoids
+        // spawning a process on every refresh; a dialog could only come from the
+        // SecItem fallback.
         let creds: Credentials
         if let cached = validCachedCredentials() {
             creds = cached
@@ -41,14 +54,24 @@ enum ClaudeProvider {
             if let exp = loaded.expiresAt, exp < Date() {
                 // Stale token: ask the Claude Code CLI to refresh it (it rewrites
                 // the Keychain itself), then read again.
-                if await CLIRefresh.run(), let fresh = try? loadCredentials(),
+                log.notice("token expired; running CLI refresh")
+                let cliRan = await CLIRefresh.run(force: force, configDir: loaded.configDir)
+                if cliRan, let fresh = try? loadCredentials(),
                    fresh.expiresAt.map({ $0 > Date() }) ?? true {
                     loaded = fresh
+                    let until = fresh.expiresAt.map { String(describing: $0) } ?? "no expiry"
+                    log.notice("CLI refresh succeeded; token valid until \(until, privacy: .public)")
                 } else {
-                    // Still stale: treat like a failed lookup so the Keychain is
-                    // not re-read on every tick.
-                    let error = UsageError.noCredentials("トークンの期限切れ。ターミナルで claude auth status を実行すると更新されます")
-                    recordLookupFailure(error)
+                    log.notice("CLI refresh failed (cliRan: \(cliRan, privacy: .public))")
+                    if !NetworkMonitor.shared.isSatisfied {
+                        throw URLError(.notConnectedToInternet)
+                    }
+                    // Still stale: treat like a failed lookup so neither the CLI nor
+                    // the Keychain is hit on every tick. Retry after the CLI refresh
+                    // interval, not the long Keychain backoff: right after a wake
+                    // from sleep the network may not be up yet.
+                    let error = UsageError.noCredentials("トークン更新に失敗（10分後に再試行）。続くならメニュー「Claude にログイン…」")
+                    recordLookupFailure(error, retryAfter: CLIRefresh.minimumInterval)
                     throw error
                 }
             }
@@ -64,7 +87,7 @@ enum ClaudeProvider {
             // Rejected token: forget it so the next refresh re-reads the
             // Keychain and picks up a fresh login.
             clearCredentialCache()
-            throw UsageError.http(http.statusCode, "認証エラー。Claude Code で /login し直してください")
+            throw UsageError.http(http.statusCode, "認証エラー。メニューの「Claude にログイン…」でログインし直してください")
         case 429:
             throw UsageError.http(429, "レート制限中。次回の自動更新まで待ちます")
         default:
@@ -96,18 +119,48 @@ enum ClaudeProvider {
         return (http, data)
     }
 
+    // MARK: Process helpers
+
+    /// Stops a process that overran its time budget: SIGTERM now and, if it is
+    /// still alive two seconds later (a child may ignore SIGTERM), SIGKILL.
+    private static func stopProcess(_ proc: Process) {
+        guard proc.isRunning else { return }
+        proc.terminate()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+        }
+    }
+
     // MARK: Token refresh via the CLI
 
-    /// Runs `claude auth status`, which makes the Claude Code CLI refresh an
-    /// expired OAuth token and write it back to the Keychain. The app never
-    /// refreshes tokens itself, so the CLI's login state stays authoritative.
+    /// Makes the Claude Code CLI refresh an expired OAuth token and write it back
+    /// to the Keychain. The app never refreshes tokens itself, so the CLI's login
+    /// state stays authoritative.
+    ///
+    /// Runs `claude -p /cost` (about 2.5 s). In print mode `/cost` is a local
+    /// command that makes no model call, but it needs a valid token, so the CLI
+    /// refreshes the expired one and rewrites the Keychain item. `claude auth
+    /// status` does NOT refresh the token (verified on Claude Code 2.1.295).
+    ///
+    /// The run is kept apart from the user's setup: `--safe-mode` disables hooks,
+    /// plugins, CLAUDE.md and MCP servers (authentication is unaffected). Only
+    /// when the CLI rejects the option ("unknown option" on stderr, i.e. an older
+    /// CLI) is the launch repeated once without it; any other failure is just
+    /// reported. The empty MCP config, the temporary working directory and
+    /// `--no-session-persistence` keep project settings, MCP servers and session
+    /// files out as well.
     enum CLIRefresh {
         static let minimumInterval: TimeInterval = 10 * 60
         nonisolated(unsafe) private static var lastAttempt: Date = .distantPast
         private static let lock = NSLock()
 
         /// Candidate locations when the app is launched from Finder (no shell PATH).
+        /// `LLMUSAGEFLOAT_CLAUDE_PATH` overrides the search (custom installs, tests).
         static func claudeExecutable() -> String? {
+            if let override = ProcessInfo.processInfo.environment["LLMUSAGEFLOAT_CLAUDE_PATH"],
+               FileManager.default.isExecutableFile(atPath: override) {
+                return override
+            }
             let home = NSHomeDirectory()
             var candidates = [
                 home + "/.local/bin/claude",
@@ -122,32 +175,121 @@ enum ClaudeProvider {
         }
 
         /// Returns true when the CLI ran and exited successfully.
-        static func run(force: Bool = false) async -> Bool {
+        static func run(force: Bool = false, configDir: String? = nil) async -> Bool {
+            // The interval gate applies once per run, not once per launch.
             let allowed: Bool = lock.withLock {
                 if !force && Date().timeIntervalSince(lastAttempt) < minimumInterval { return false }
                 lastAttempt = Date()
                 return true
             }
             guard allowed, let exe = claudeExecutable() else { return false }
-            return await withCheckedContinuation { cont in
+            switch await launch(exe, arguments: cliArguments(safeMode: true), configDir: configDir) {
+            case .succeeded:
+                return true
+            case .exitedNonZero(let stderr):
+                // Only an older CLI that rejects `--safe-mode` gets a second launch
+                // without it (that one may run the user's hooks). Any other failure,
+                // e.g. no network right after a wake, is simply reported.
+                guard stderr.lowercased().contains("unknown option") else {
+                    ClaudeProvider.log.notice("CLI refresh launch exited non-zero")
+                    return false
+                }
+                ClaudeProvider.log.notice("CLI does not know --safe-mode; retrying without it")
+                if case .succeeded = await launch(exe, arguments: cliArguments(safeMode: false), configDir: configDir) {
+                    return true
+                }
+                return false
+            case .stopped, .notStarted:
+                // Timed out or died from a signal, or could not be started: another
+                // launch would only wait or fail again.
+                return false
+            }
+        }
+
+        private static func cliArguments(safeMode: Bool) -> [String] {
+            var args = ["-p", "/cost"]
+            if safeMode { args.append("--safe-mode") }
+            args += ["--no-session-persistence", "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}"]
+            return args
+        }
+
+        /// How a single launch of the CLI ended.
+        private enum LaunchResult {
+            case succeeded
+            /// Ran and exited non-zero on its own; carries the first part of its
+            /// stderr (an option-parsing error message, never credentials).
+            case exitedNonZero(String)
+            /// Stopped by the safety timer, or died from a signal.
+            case stopped
+            /// `Process.run()` threw.
+            case notStarted
+        }
+
+        /// Raised by the safety timer so the termination handler can tell "stopped
+        /// by us" from "exited non-zero on its own" (a CLI may catch SIGTERM and
+        /// exit normally instead of dying from the signal).
+        private final class StopFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var raised = false
+            func raise() { lock.withLock { raised = true } }
+            var isRaised: Bool { lock.withLock { raised } }
+        }
+
+        /// One launch of the CLI. The continuation is resumed exactly once: by the
+        /// termination handler, or right away when the process cannot be started.
+        private static func launch(_ exe: String, arguments: [String], configDir: String?) async -> LaunchResult {
+            await withCheckedContinuation { cont in
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: exe)
-                proc.arguments = ["auth", "status"]
+                proc.arguments = arguments
+                // Run from a neutral directory so no project settings are loaded.
+                proc.currentDirectoryURL = FileManager.default.temporaryDirectory
+                proc.standardInput = FileHandle.nullDevice
                 proc.standardOutput = FileHandle.nullDevice
-                proc.standardError = FileHandle.nullDevice
+                // stderr goes to a temporary file rather than a pipe: reading a
+                // pipe to EOF could block if the CLI left a child holding it open.
+                let errURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("llmusagefloat-cli-\(UUID().uuidString).err")
+                FileManager.default.createFile(atPath: errURL.path, contents: nil)
+                let errHandle = try? FileHandle(forWritingTo: errURL)
+                proc.standardError = errHandle ?? FileHandle.nullDevice
+                // Reads the captured stderr (first 4 KB) and removes the file.
+                let takeStderr: @Sendable () -> String = {
+                    try? errHandle?.close()
+                    let data = (try? Data(contentsOf: errURL)) ?? Data()
+                    try? FileManager.default.removeItem(at: errURL)
+                    return String(decoding: data.prefix(4096), as: UTF8.self)
+                }
                 var env = ProcessInfo.processInfo.environment
-                env["PATH"] = (env["PATH"] ?? "") + ":/opt/homebrew/bin:/usr/local/bin:" + NSHomeDirectory() + "/.local/bin"
+                // An empty PATH element means "current directory": never produce one.
+                let base = env["PATH"].flatMap { $0.isEmpty ? nil : $0 } ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+                env["PATH"] = base + ":/opt/homebrew/bin:/usr/local/bin:" + NSHomeDirectory() + "/.local/bin"
+                if let configDir { env["CLAUDE_CONFIG_DIR"] = configDir }
                 proc.environment = env
-                proc.terminationHandler = { p in cont.resume(returning: p.terminationStatus == 0) }
+                let stoppedByTimer = StopFlag()
+                proc.terminationHandler = { p in
+                    let stderr = takeStderr()
+                    if p.terminationReason == .exit && p.terminationStatus == 0 {
+                        cont.resume(returning: .succeeded)
+                    } else if stoppedByTimer.isRaised || p.terminationReason == .uncaughtSignal {
+                        cont.resume(returning: .stopped)
+                    } else {
+                        cont.resume(returning: .exitedNonZero(stderr))
+                    }
+                }
                 do {
                     try proc.run()
                 } catch {
-                    cont.resume(returning: false)
+                    _ = takeStderr()
+                    cont.resume(returning: .notStarted)
                     return
                 }
-                // Safety net: never hang a refresh on a stuck CLI.
+                // Safety net: never hang a refresh on a stuck CLI (SIGTERM, then SIGKILL).
                 DispatchQueue.global().asyncAfter(deadline: .now() + 30) {
-                    if proc.isRunning { proc.terminate() }
+                    if proc.isRunning {
+                        stoppedByTimer.raise()
+                        ClaudeProvider.stopProcess(proc)
+                    }
                 }
             }
         }
@@ -198,10 +340,12 @@ enum ClaudeProvider {
         }
     }
 
-    private static func recordLookupFailure(_ error: Error) {
+    /// - Parameter retryAfter: how long `fetch` keeps serving `error` before it
+    ///   tries again.
+    private static func recordLookupFailure(_ error: Error, retryAfter: TimeInterval = keychainRetryInterval) {
         cacheLock.withLock {
             lastLookupError = error
-            nextKeychainRetry = Date().addingTimeInterval(keychainRetryInterval)
+            nextKeychainRetry = Date().addingTimeInterval(retryAfter)
         }
     }
 
@@ -232,15 +376,21 @@ enum ClaudeProvider {
 
     static func loadCredentials() throws -> Credentials {
         // Return at the first source whose token is not expired (each Keychain
-        // item can raise its own permission dialog, so stop as early as
-        // possible); otherwise fall back to the first parseable one so the
-        // caller can report the expiry.
+        // read spawns /usr/bin/security, which raises no dialog; only the SecItem
+        // fallback could, so stop as early as possible); otherwise fall back to
+        // the first parseable one so the caller can report the expiry.
         var stale: Credentials?
-        func consider(_ data: Data?) -> Credentials? {
-            guard let data, let c = parseCredentials(data) else { return nil }
+        func consider(_ data: Data?, configDir: String? = nil) -> Credentials? {
+            guard let data, let c = parseCredentials(data, configDir: configDir) else { return nil }
             if c.expiresAt.map({ $0 > Date() }) ?? true { return c }
             if stale == nil { stale = c }
             return nil
+        }
+        let appDir = appConfigDirectory()
+        if FileManager.default.fileExists(atPath: appDir) {
+            for service in keychainServiceNames(configDir: appDir) {
+                if let fresh = consider(readKeychain(service: service), configDir: appDir) { return fresh }
+            }
         }
         for service in keychainServiceNames() {
             if let fresh = consider(readKeychain(service: service)) { return fresh }
@@ -249,23 +399,77 @@ enum ClaudeProvider {
         if let stale {
             return stale
         }
-        throw UsageError.noCredentials("Claude Code CLI が未ログインです。ターミナルで claude auth login を実行してください（デスクトップアプリのログインとは別です）")
+        throw UsageError.noCredentials("Claude にログインしていません。メニューの「Claude にログイン…」を実行してください")
+    }
+
+    static func hasFreshDedicatedCredentials() -> Bool {
+        let dir = appConfigDirectory()
+        guard FileManager.default.fileExists(atPath: dir) else { return false }
+        for service in keychainServiceNames(configDir: dir) {
+            if let data = readKeychain(service: service),
+               let creds = parseCredentials(data, configDir: dir),
+               creds.expiresAt.map({ $0 > Date() }) ?? true {
+                return true
+            }
+        }
+        return false
     }
 
     /// Claude Code ≥ 2.1 stores the login under a per-config-directory item,
     /// `Claude Code-credentials-<first 8 hex of sha256(configDir)>`; the legacy
     /// unsuffixed item may only hold MCP OAuth state. Try the hashed names first.
     static func keychainServiceNames() -> [String] {
-        let dir = configDirectory()
-        let trimmed = dir.hasSuffix("/") ? String(dir.dropLast()) : dir
+        keychainServiceNames(configDir: configDirectory()) + [keychainService]
+    }
+
+    static func keychainServiceNames(configDir: String) -> [String] {
+        let trimmed = configDir.hasSuffix("/") ? String(configDir.dropLast()) : configDir
         var names: [String] = []
         for candidate in [trimmed, trimmed + "/"] {
             let digest = SHA256.hash(data: Data(candidate.utf8))
             let hex = digest.map { String(format: "%02x", $0) }.joined()
             names.append("\(keychainService)-\(hex.prefix(8))")
         }
-        names.append(keychainService)
         return names
+    }
+
+    static func appConfigDirectory() -> String {
+        NSHomeDirectory() + "/Library/Application Support/LLMUsageFloat/claude-config"
+    }
+
+    @MainActor
+    static func openLoginInTerminal() throws {
+        guard let exe = CLIRefresh.claudeExecutable() else {
+            throw UsageError.other("claude コマンドが見つかりません（~/.local/bin など）")
+        }
+        let dir = appConfigDirectory()
+        let commandURL = URL(fileURLWithPath: dir).appendingPathComponent("login.command")
+        func shellQuote(_ value: String) -> String {
+            "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+        let command = """
+        #!/bin/zsh
+        export CLAUDE_CONFIG_DIR=\(shellQuote(dir))
+        echo "LLM Usage Float 専用の Claude Code ログインを作成します。ブラウザでログインしてください。"
+        \(shellQuote(exe)) auth login
+        echo
+        echo "完了しました。このウィンドウは閉じてかまいません。"
+
+        """
+        do {
+            try FileManager.default.createDirectory(
+                atPath: dir, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir)
+            try command.write(to: commandURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: commandURL.path)
+        } catch {
+            throw UsageError.other("専用ログインの準備に失敗しました：\(error.localizedDescription)")
+        }
+        guard NSWorkspace.shared.open(commandURL) else {
+            throw UsageError.other("ターミナルを開けませんでした")
+        }
     }
 
     static func configDirectory() -> String {
@@ -276,11 +480,120 @@ enum ClaudeProvider {
         return NSHomeDirectory() + "/.claude"
     }
 
-    static func readKeychain(service: String) -> Data? {
-        readKeychain(service: service, status: nil)
+    /// Outcome of reading a Keychain item through `/usr/bin/security`. The reasons
+    /// are short fixed strings or exit codes, never secret material.
+    enum KeychainReadResult {
+        case found(Data)
+        /// The tool ran and reported that the item does not exist.
+        case notFound
+        /// The tool could not be used at all (missing, could not be launched). The
+        /// only case in which the caller may try the Security framework instead.
+        case unavailable(String)
+        /// The tool ran but gave no usable answer (timeout or other signal,
+        /// non-zero exit, empty or undecodable output). Not retried through the
+        /// Security framework: a timeout usually means the tool itself was waiting
+        /// on a dialog, and a second one must not follow it.
+        case failed(String)
     }
 
-    static func readKeychain(service: String, status out: UnsafeMutablePointer<OSStatus>?) -> Data? {
+    /// Reads a generic-password item by running
+    /// `/usr/bin/security find-generic-password -s <service> -w`.
+    ///
+    /// Claude Code CLI writes its Keychain item with that same tool, so the tool
+    /// is always on the item's access list and never raises the macOS "allow
+    /// access / enter login password" dialog. A direct `SecItemCopyMatching` from
+    /// this app needs its own per-app "Always Allow" grant, which users keep
+    /// getting prompted for.
+    static func readKeychainWithSecurityTool(service: String) -> KeychainReadResult {
+        let toolPath = "/usr/bin/security"
+        guard FileManager.default.isExecutableFile(atPath: toolPath) else {
+            return .unavailable("security tool not found")
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: toolPath)
+        proc.arguments = ["find-generic-password", "-s", service, "-w"]
+        let outPipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            return .unavailable("could not launch security")
+        }
+        // Safety net: never hang a refresh on a stuck tool (SIGTERM, then SIGKILL).
+        DispatchQueue.global().asyncAfter(deadline: .now() + 15) { stopProcess(proc) }
+        // Read to EOF before waiting: waiting first could deadlock on a full pipe.
+        let raw = outPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        // Also covers the safety timer above (SIGTERM / SIGKILL).
+        if proc.terminationReason == .uncaughtSignal { return .failed("terminated by signal") }
+        switch proc.terminationStatus {
+        case 0:
+            if let data = decodeSecurityToolOutput(raw) { return .found(data) }
+            // nil means either nothing but line breaks, or bytes that are not UTF-8.
+            let blank = raw.isEmpty || raw.allSatisfy { $0 == 0x0A || $0 == 0x0D }
+            return .failed(blank ? "empty output" : "undecodable output")
+        case 44:
+            // The tool's "item not found" exit code (errSecItemNotFound).
+            return .notFound
+        default:
+            return .failed("exit \(proc.terminationStatus)")
+        }
+    }
+
+    /// Turns the stdout of `security find-generic-password -w` into the stored
+    /// secret. The tool prints the password as text when it is printable and as
+    /// bare hex digits otherwise, so an even-length run of hex digits is decoded
+    /// back to bytes. Returns nil for empty (or non-UTF-8) output.
+    static func decodeSecurityToolOutput(_ raw: Data) -> Data? {
+        guard var text = String(data: raw, encoding: .utf8) else { return nil }
+        // Strip trailing line breaks only (not other whitespace). Done on unicode
+        // scalars because "\r\n" is a single Character in Swift.
+        while let last = text.unicodeScalars.last, last == "\n" || last == "\r" {
+            text.unicodeScalars.removeLast()
+        }
+        if text.isEmpty { return nil }
+
+        func hexValue(_ c: UInt8) -> UInt8? {
+            switch c {
+            case UInt8(ascii: "0")...UInt8(ascii: "9"): return c - UInt8(ascii: "0")
+            case UInt8(ascii: "a")...UInt8(ascii: "f"): return c - UInt8(ascii: "a") + 10
+            case UInt8(ascii: "A")...UInt8(ascii: "F"): return c - UInt8(ascii: "A") + 10
+            default: return nil
+            }
+        }
+        let nibbles = text.utf8.compactMap(hexValue)
+        if nibbles.count == text.utf8.count, nibbles.count % 2 == 0 {
+            var bytes = Data(capacity: nibbles.count / 2)
+            for i in stride(from: 0, to: nibbles.count, by: 2) {
+                bytes.append((nibbles[i] << 4) | nibbles[i + 1])
+            }
+            return bytes
+        }
+        return Data(text.utf8)
+    }
+
+    /// Preferred Keychain read: through `/usr/bin/security` (no permission
+    /// dialog). The Security framework is used only when the tool is unavailable
+    /// (missing or not launchable) - not for an item that does not exist, and not
+    /// after a runtime failure: a timeout usually means the tool itself was
+    /// waiting on a dialog, and a second SecItem dialog must not follow it.
+    static func readKeychain(service: String) -> Data? {
+        switch readKeychainWithSecurityTool(service: service) {
+        case .found(let data):
+            return data
+        case .notFound, .failed:
+            return nil
+        case .unavailable:
+            return readKeychainWithSecItem(service: service, status: nil)
+        }
+    }
+
+    /// Direct read through the Security framework. May raise the macOS per-app
+    /// "allow access" dialog, which is why `readKeychain(service:)` tries the
+    /// `security` tool first.
+    static func readKeychainWithSecItem(service: String, status out: UnsafeMutablePointer<OSStatus>?) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -302,14 +615,15 @@ enum ClaudeProvider {
         try? Data(contentsOf: credentialsFileURL())
     }
 
-    static func parseCredentials(_ data: Data) -> Credentials? {
+    static func parseCredentials(_ data: Data, configDir: String? = nil) -> Credentials? {
         guard let root = try? JSON.object(from: data) else { return nil }
         let oauth = (root["claudeAiOauth"] as? [String: Any]) ?? root
         guard let token = JSON.string(oauth["accessToken"]), !token.isEmpty else { return nil }
         return Credentials(
             accessToken: token,
             expiresAt: JSON.date(oauth["expiresAt"]),
-            subscriptionType: JSON.string(oauth["subscriptionType"])
+            subscriptionType: JSON.string(oauth["subscriptionType"]),
+            configDir: configDir
         )
     }
 }

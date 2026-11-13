@@ -5,6 +5,21 @@ import SwiftUI
 final class FloatingPanel: NSPanel {
     private static let autosaveName = "LLMUsageFloat.Panel"
 
+    /// Level of the pinned desktop mode: just above the Finder desktop icons,
+    /// below every normal window.
+    private static var desktopLevel: NSWindow.Level {
+        NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+    }
+
+    /// The display mode last passed to `apply(mode:)`.
+    private var mode: WindowMode = .desktop
+    /// Desktop mode only: the panel was clicked and temporarily sits at the normal level.
+    private(set) var isRaised = false
+    /// True from the mouse-down that raised the panel until a tap handler consumes it.
+    private var raisedByCurrentClick = false
+    /// Token of the global mouse-down monitor installed in `init`.
+    private var globalClickMonitor: Any?
+
     init<Content: View>(rootView: Content, mode: WindowMode) {
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: 300, height: 240),
@@ -33,6 +48,28 @@ final class FloatingPanel: NSPanel {
         if !setFrameUsingName(Self.autosaveName) {
             placeInTopRightCorner()
         }
+
+        // Desktop mode: a click in another app, or switching to another app,
+        // sends a raised panel back to the desktop. Global monitors only see
+        // events delivered to OTHER applications, so clicks on this panel or on
+        // this app's own menus never trigger it.
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            self?.lowerToDesktop()
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(otherAppActivated(_:)),
+            name: NSWorkspace.didActivateApplicationNotification,
+            object: nil
+        )
+    }
+
+    deinit {
+        if let monitor = globalClickMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
     }
 
     override var canBecomeKey: Bool { true }
@@ -40,10 +77,11 @@ final class FloatingPanel: NSPanel {
 
     /// Applies the window level, Spaces behavior and shadow for the given display mode.
     func apply(mode: WindowMode) {
+        self.mode = mode
+        isRaised = false
         switch mode {
         case .desktop:
-            // Just above the Finder desktop icons, below every normal window.
-            level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+            level = Self.desktopLevel
             collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
             hasShadow = false
         case .normal:
@@ -56,6 +94,59 @@ final class FloatingPanel: NSPanel {
             hasShadow = true
         }
         invalidateShadow()
+    }
+
+    // MARK: Desktop mode: raise on click, lower on outside click
+    //
+    // In `.desktop` mode the panel sits below every normal window. A click on it
+    // raises it to the normal level like any other window; a click in another
+    // app (global monitor) or switching to another app puts it back on the
+    // desktop. The other modes never raise or lower.
+
+    /// Raises the panel from the desktop level. Returns false when nothing
+    /// changed (not in desktop mode, or already raised).
+    private func raiseFromDesktop() -> Bool {
+        guard mode == .desktop, !isRaised else { return false }
+        level = .normal
+        hasShadow = true
+        invalidateShadow()
+        orderFrontRegardless()
+        isRaised = true
+        return true
+    }
+
+    /// Sends a raised panel back to the desktop level. No-op in the other modes
+    /// or when the panel is not raised.
+    func lowerToDesktop() {
+        guard mode == .desktop, isRaised else { return }
+        isRaised = false
+        level = Self.desktopLevel
+        hasShadow = false
+        invalidateShadow()
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            raisedByCurrentClick = raiseFromDesktop()
+        }
+        // Always deliver the click: a drag that starts with this mouse-down must keep working.
+        super.sendEvent(event)
+    }
+
+    /// Returns whether the mouse-down being handled raised the panel, and resets
+    /// the flag. Tap handlers call this so the click that only brings the panel
+    /// forward does not also act on the content (as with any background window).
+    func consumeRaiseClick() -> Bool {
+        let raised = raisedByCurrentClick
+        raisedByCurrentClick = false
+        return raised
+    }
+
+    @objc private func otherAppActivated(_ note: Notification) {
+        let activated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        if activated?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            lowerToDesktop()
+        }
     }
 
     private func placeInTopRightCorner() {

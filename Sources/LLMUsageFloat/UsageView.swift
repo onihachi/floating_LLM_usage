@@ -255,7 +255,11 @@ struct UsageRow: View {
         }
         .contentShape(Rectangle())
         // A plain click toggles; drags still go to the panel-move gesture.
-        .onTapGesture { onToggle() }
+        .onTapGesture {
+            // The click that raised the panel only brings it forward.
+            if FloatingPanel.current?.consumeRaiseClick() == true { return }
+            onToggle()
+        }
     }
 
     /// Width of the compact bar; small enough to leave room for the label,

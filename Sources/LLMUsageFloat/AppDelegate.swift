@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var timer: Timer?
     private var cancellables = Set<AnyCancellable>()
+    private var lastNetworkRefresh: Date?
 
     private let store = UsageStore()
     private let settings = Settings.shared
@@ -35,6 +36,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             object: nil
         )
 
+        NetworkMonitor.shared.onBecameAvailable = { [weak self] in
+            guard let self else { return }
+            let now = Date()
+            if let last = self.lastNetworkRefresh, now.timeIntervalSince(last) < 60 { return }
+            self.lastNetworkRefresh = now
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                self?.store.refreshAll(force: true)
+            }
+        }
+        NetworkMonitor.shared.start()
         store.refreshAll()
     }
 
@@ -149,6 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let visible = panel?.isVisible ?? false
         menu.addItem(makeItem(visible ? "ウィンドウを隠す" : "ウィンドウを表示", action: #selector(togglePanel)))
         menu.addItem(makeItem("今すぐ更新", action: #selector(refreshNow), key: "r"))
+        menu.addItem(makeItem("Claude にログイン…", action: #selector(loginToClaude)))
         menu.addItem(.separator())
 
         let opacityMenu = NSMenu()
@@ -227,6 +240,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func refreshNow() {
         store.refreshAll(force: true)
+    }
+
+    @objc private func loginToClaude() {
+        do {
+            try ClaudeProvider.openLoginInTerminal()
+            store.watchForDedicatedLogin()
+        } catch {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Claude にログインできません"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
     }
 
     @objc private func setOpacity(_ sender: NSMenuItem) {

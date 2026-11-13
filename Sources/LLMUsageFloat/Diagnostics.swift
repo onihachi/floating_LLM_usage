@@ -10,15 +10,49 @@ enum Diagnostics {
         print("LLMUsageFloat \(info["CFBundleShortVersionString"] ?? "?") (\(info["CFBundleVersion"] ?? "?"))")
         print("== Claude Code ==")
         print("config dir: \(ClaudeProvider.configDirectory())")
+        let appConfigDir = ClaudeProvider.appConfigDirectory()
+        let appConfigDirExists = FileManager.default.fileExists(atPath: appConfigDir)
+        print("app config dir: \(appConfigDir) (exists: \(appConfigDirExists))")
         print("claude CLI: \(ClaudeProvider.CLIRefresh.claudeExecutable() ?? "not found")")
-        for service in ClaudeProvider.keychainServiceNames() {
-            var status: OSStatus = errSecSuccess
-            let kc = ClaudeProvider.readKeychain(service: service, status: &status)
-            let kcMsg = (SecCopyErrorMessageString(status, nil) as String?) ?? ""
-            let kcParsed = kc.map { ClaudeProvider.parseCredentials($0) != nil } ?? false
-            print("keychain '\(service)': status \(status) (\(kcMsg)), readable: \(kc != nil), parsed: \(kcParsed)")
-            if kc != nil { print("  attrs: " + keychainAttributes(service: service)) }
-            if let kc, !kcParsed { print("  shape: " + shape(of: kc)) }
+        // `--dump --refresh`: also run the token-refresh command the app uses.
+        if CommandLine.arguments.contains("--refresh") {
+            let start = Date()
+            let refreshConfigDir = appConfigDirExists ? appConfigDir : nil
+            let ok = await ClaudeProvider.CLIRefresh.run(force: true, configDir: refreshConfigDir)
+            let secs = String(format: "%.1f", Date().timeIntervalSince(start))
+            print("CLI refresh (claude -p /cost, config dir: \(refreshConfigDir ?? "default")): \(ok ? "ok" : "FAILED") in \(secs) s")
+        }
+        let dedicatedServices: [(String, String?)] = appConfigDirExists
+            ? ClaudeProvider.keychainServiceNames(configDir: appConfigDir).map { ($0, appConfigDir) }
+            : []
+        let defaultServices = ClaudeProvider.keychainServiceNames().map { ($0, nil as String?) }
+        for (service, configDir) in dedicatedServices + defaultServices {
+            // The app reads the Keychain through /usr/bin/security first.
+            var kc: Data?
+            switch ClaudeProvider.readKeychainWithSecurityTool(service: service) {
+            case .found(let data):
+                kc = data
+                let parsed = ClaudeProvider.parseCredentials(data, configDir: configDir) != nil
+                print("keychain '\(service)' via security tool: found \(data.count) bytes, parsed: \(parsed)")
+            case .notFound:
+                print("keychain '\(service)' via security tool: not found")
+            case .unavailable(let reason):
+                print("keychain '\(service)' via security tool: unavailable (\(reason))")
+                // Only in this case does the app fall back to the Security framework,
+                // so show what it sees.
+                var status: OSStatus = errSecSuccess
+                kc = ClaudeProvider.readKeychainWithSecItem(service: service, status: &status)
+                let kcMsg = (SecCopyErrorMessageString(status, nil) as String?) ?? ""
+                let kcParsed = kc.map { ClaudeProvider.parseCredentials($0, configDir: configDir) != nil } ?? false
+                print("  fallback SecItem: keychain '\(service)': status \(status) (\(kcMsg)), readable: \(kc != nil), parsed: \(kcParsed)")
+            case .failed(let reason):
+                // The tool ran but gave no usable answer; the app does not retry via SecItem.
+                print("keychain '\(service)' via security tool: failed (\(reason))")
+            }
+            if let kc {
+                print("  attrs: " + keychainAttributes(service: service))
+                if ClaudeProvider.parseCredentials(kc, configDir: configDir) == nil { print("  shape: " + shape(of: kc)) }
+            }
         }
         let fileURL = ClaudeProvider.credentialsFileURL()
         let file = ClaudeProvider.readCredentialsFile()
@@ -27,7 +61,13 @@ enum Diagnostics {
         if let file, !fileParsed { print("  shape: " + shape(of: file)) }
         do {
             let creds = try ClaudeProvider.loadCredentials()
-            print("credentials: ok, expiresAt \(creds.expiresAt.map { "\($0)" } ?? "nil"), plan \(creds.subscriptionType ?? "nil")")
+            let expiryState: String
+            if let exp = creds.expiresAt {
+                expiryState = exp > Date() ? "valid" : "expired"
+            } else {
+                expiryState = "no expiry"
+            }
+            print("credentials: ok, expiresAt \(creds.expiresAt.map { "\($0)" } ?? "nil") (\(expiryState)), plan \(creds.subscriptionType ?? "nil"), source dir: \(creds.configDir ?? "default")")
             let (http, data) = try await ClaudeProvider.request(creds)
             print("HTTP \(http.statusCode)")
             print(prettyJSON(data))
