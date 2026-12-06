@@ -99,16 +99,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
             .store(in: &cancellables)
-
-        store.$claude
-            .combineLatest(store.$codex)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                Task { @MainActor in
-                    self?.updateStatusTitle()
-                }
-            }
-            .store(in: &cancellables)
     }
 
     private func scheduleTimer(interval: TimeInterval) {
@@ -131,27 +121,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 ?? NSImage(systemSymbolName: "gauge", accessibilityDescription: "LLM Usage")
             image?.isTemplate = true
             button.image = image
-            button.imagePosition = .imageLeading
+            // Icon only: the percentages live in the floating panel.
+            button.imagePosition = .imageOnly
         }
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
         statusItem = item
-        updateStatusTitle()
-    }
-
-    /// Shows the shortest window of each provider in the menu bar, e.g. "C 42% · X 13%".
-    private func updateStatusTitle() {
-        var parts: [String] = []
-        if settings.showClaude, let w = store.claude.windows.first {
-            parts.append("C \(Int(w.clampedPercent.rounded()))%")
-        }
-        if settings.showCodex, let w = store.codex.windows.first {
-            parts.append("X \(Int(w.clampedPercent.rounded()))%")
-        }
-        let title = parts.joined(separator: " · ")
-        statusItem?.button?.title = title.isEmpty ? "" : " " + title
-        statusItem?.button?.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
     }
 
     // Rebuild the menu on every open so check marks reflect current settings.
@@ -282,12 +258,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleClaude() {
         settings.showClaude.toggle()
-        updateStatusTitle()
     }
 
     @objc private func toggleCodex() {
         settings.showCodex.toggle()
-        updateStatusTitle()
     }
 
     @objc private func quit() {

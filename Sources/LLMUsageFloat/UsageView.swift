@@ -19,6 +19,7 @@ struct UsageView: View {
                         title: "Claude Code",
                         status: store.claude,
                         accent: Color(red: 0.85, green: 0.47, blue: 0.34),
+                        paceColor: Color(red: 1.0, green: 0.55, blue: 0.20),
                         now: context.date,
                         settings: settings
                     )
@@ -31,6 +32,7 @@ struct UsageView: View {
                         title: "Codex",
                         status: store.codex,
                         accent: Color(red: 0.25, green: 0.78, blue: 0.60),
+                        paceColor: Color(red: 0.25, green: 0.55, blue: 1.0),
                         now: context.date,
                         settings: settings
                     )
@@ -172,6 +174,8 @@ struct ProviderSection: View {
     let title: String
     let status: ProviderStatus
     let accent: Color
+    /// Color of the "today" line on 7-day bars.
+    let paceColor: Color
     let now: Date
     @ObservedObject var settings: Settings
 
@@ -208,6 +212,7 @@ struct ProviderSection: View {
                 UsageRow(
                     window: window,
                     now: now,
+                    paceColor: paceColor,
                     collapsed: !settings.expandedWindows.contains(window.id),
                     onToggle: { settings.toggleExpanded(window.id) }
                 )
@@ -233,11 +238,13 @@ struct ProviderSection: View {
 struct UsageRow: View {
     let window: UsageWindow
     let now: Date
+    var paceColor: Color = .accentColor
     /// Collapsed rows show one line (label, percent, time left) and no bar.
     var collapsed: Bool = false
     var onToggle: () -> Void = {}
 
     private var percent: Double { window.clampedPercent }
+    private var paceDay: Int? { window.paceDay(now: now) }
 
     private var barColor: Color {
         if percent < 50 { return Color.green }
@@ -281,6 +288,7 @@ struct UsageRow: View {
                     .frame(width: max(0, compactBarWidth * percent / 100))
             }
             .frame(width: compactBarWidth, height: 5)
+            .overlay { if let day = paceDay { PaceTicks(day: day, color: paceColor) } }
             Text("\(Int(percent.rounded()))%")
                 .font(.system(size: 11, weight: .medium, design: .rounded))
                 .monospacedDigit()
@@ -314,6 +322,7 @@ struct UsageRow: View {
                 }
             }
             .frame(height: 6)
+            .overlay { if let day = paceDay { PaceTicks(day: day, color: paceColor) } }
 
             HStack {
                 if let reset = window.resetsAt {
@@ -327,6 +336,46 @@ struct UsageRow: View {
             .font(.system(size: 10))
             .foregroundStyle(.secondary)
         }
+    }
+}
+
+// MARK: - 7-day pace ticks
+
+extension UsageWindow {
+    /// For a 7-day window, which day of the window `now` falls on (1...7);
+    /// nil for any other window or when the reset time is unknown.
+    func paceDay(now: Date) -> Int? {
+        guard label.hasPrefix("7日間"), let reset = resetsAt else { return nil }
+        let start = reset.addingTimeInterval(-7 * 86_400)
+        let day = Int((now.timeIntervalSince(start) / 86_400).rounded(.down)) + 1
+        return min(7, max(1, day))
+    }
+}
+
+/// Six faint dividers splitting a bar into seven days, plus a stronger line at
+/// the end of the current day: staying left of it means usage is on pace.
+struct PaceTicks: View {
+    let day: Int
+    let color: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            ZStack(alignment: .topLeading) {
+                ForEach(1..<7, id: \.self) { i in
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.25))
+                        .frame(width: 1, height: h)
+                        .offset(x: w * CGFloat(i) / 7 - 0.5)
+                }
+                Rectangle()
+                    .fill(color)
+                    .frame(width: 2, height: h + 4)
+                    .offset(x: min(w - 2, w * CGFloat(day) / 7 - 1), y: -2)
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 
